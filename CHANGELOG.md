@@ -4,6 +4,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [39] - 2026-09-14
+
+- Align the extension with GNOME review best practices: make packaged contents
+  explicit and contain cross-version Shell API fallbacks.
+- Split preferences into focused modules and simplify command lifecycle,
+  cleanup, and diagnostic logging without changing command behavior; owned
+  window and compositor-actor signals stop transient work before teardown,
+  including graphics teardown, without speculative GObject liveness probes.
+- Keep modal cleanup independent of failed shortcut restoration, cancel
+  preferences work and dialogs on close, and report failed optsize settings
+  writes without losing unapplied JSON drafts.
+- Keep full-setting resets atomic when policy locks any key, and isolate
+  preference module tests from Shell-only test resources.
+
 ## [38] - 2026-09-07
 
 - Apply preference edits immediately, distinguish fallback from breakpoint
