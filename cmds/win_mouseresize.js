@@ -14,15 +14,17 @@ import {
   preserveResizeAnchors,
 } from "../common/window.js";
 import {
-  connectObjectIfSignal,
   connectWhenWindowRestored,
   getCursorTracker,
   getDisplay,
   getFocusedWindow,
   getMonitorManager,
   getPointerData,
+  getWindowMinSize,
   normalizeWindow,
+  queueIdle,
   setResizeCursor,
+  watchWindowLifetime,
 } from "../shell/compat.js";
 
 const RESIZE_STEP = 100;
@@ -85,23 +87,45 @@ class MouseResizeSession {
   }
 
   start() {
-    this.logger.verboseLog("win_mouseresize: enter resize mode");
-    if (!normalizeWindow(this.win)) {
-      this._begin();
-      return;
+    // Window normalization and signal setup can fail before modal setup begins.
+    try {
+      this.stopWatchingWindow = watchWindowLifetime(this.win, () => this.end());
+      if (!this.win) return;
+      this.logger.verboseLog("win_mouseresize: enter resize mode");
+      const win = this.win;
+      const changed = normalizeWindow(win, () => this.win === win);
+      if (!this.win) return;
+      if (!changed) {
+        this._begin();
+        return;
+      }
+      this.logger.verboseLog(
+        "win_mouseresize: waiting for restored window before resizing",
+      );
+      connectWhenWindowRestored(
+        this.win,
+        this,
+        () => this._begin(),
+        () => this.end(),
+      );
+    } catch (error) {
+      this.end();
+      throw error;
     }
-    this.logger.verboseLog(
-      "win_mouseresize: waiting for restored window before resizing",
-    );
-    connectWhenWindowRestored(
-      this.win,
-      this,
-      () => this._begin(),
-      () => this.end(),
-    );
   }
 
   _begin() {
+    if (!this.win) return;
+    // Both immediate and post-restore startup must roll back partial resources.
+    try {
+      this._setup();
+    } catch (error) {
+      this.end();
+      throw error;
+    }
+  }
+
+  _setup() {
     this.cursorTracker = getCursorTracker();
     if (!this.cursorTracker) {
       this.logger.verboseLog("win_mouseresize: no cursor tracker");
@@ -131,44 +155,52 @@ class MouseResizeSession {
     this.shiftPressed = this._modifierPressed(Clutter.ModifierType.SHIFT_MASK);
 
     this._updateIndicator(this.startRect);
-    setResizeCursor(true);
-    this.cursorSet = true;
-    this._connect(
-      this.win,
-      "size-changed",
-      () => this._queueWindowSync(),
-      "position-changed",
-      () => this._queueWindowSync(),
-    );
-    this.cursorTracker.connect(() => this._onPointerMove(), this);
-    this._connectExitSignals();
+    this.cursorSet = setResizeCursor(true);
+    this._connectSignals();
   }
 
   exit(reason) {
-    if (this.ended) return;
+    if (!this.win) return;
     this.end();
     this.logger.verboseLog(`win_mouseresize: exit resize mode (${reason})`);
   }
 
   end() {
-    if (this.ended) return;
-    this.ended = true;
-    this.bindingOverride?.restore();
-    this._releaseModal();
-    if (this.cursorSet) setResizeCursor(false);
-    for (const object of this.connectedObjects) object.disconnectObject?.(this);
-    this.connectedObjects.clear();
-    this.cursorTracker?.disconnect(this);
-    for (
-      const id of [
-        this.resizeSourceId,
-        this.windowSyncSourceId,
-        this.modifierWatchSourceId,
-      ]
-    ) if (id) GLib.source_remove(id);
-    this.indicator?.destroy();
+    if (!this.win) return;
     this.win = null;
+    const sourceIds = [
+      this.resizeSourceId,
+      this.windowSyncSourceId,
+      this.modifierWatchSourceId,
+    ];
+    this.resizeSourceId = 0;
+    this.windowSyncSourceId = 0;
+    this.modifierWatchSourceId = 0;
+    let failure;
+    for (
+      const cleanup of [
+        () => this.stopWatchingWindow?.(),
+        ...sourceIds.filter(Boolean).map((id) => () => GLib.source_remove(id)),
+        ...[...this.connectedObjects].map(
+          (object) => () => object.disconnectObject(this),
+        ),
+        () => this._releaseModal(),
+        () => this.indicator?.destroy(),
+        () => this.cursorSet && setResizeCursor(false),
+        () => this.bindingOverride?.restore(),
+      ]
+    ) {
+      // Cleanup steps are independent: a failed one must not strand modal input
+      // or prevent other resources and shortcut overrides from being released.
+      try {
+        cleanup();
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    this.connectedObjects.clear();
     this.onEnd();
+    if (failure) this.logger.error("win_mouseresize: cleanup failed", failure);
   }
 
   _point() {
@@ -186,6 +218,7 @@ class MouseResizeSession {
   }
 
   _onPointerMove() {
+    if (!this.win) return false;
     const point = this._point();
     const delta = getPointDelta(this.startPoint, point);
     if (!this._lockEdges(delta, this.startPoint, this.startRect)) return true;
@@ -203,10 +236,12 @@ class MouseResizeSession {
 
   _queueResize(rect, reanchor) {
     this.pendingResize = { rect, reanchor };
-    this._idle("resizeSourceId", () => {
+    if (this.resizeSourceId) return;
+    this.resizeSourceId = queueIdle(() => {
+      this.resizeSourceId = 0;
+      if (!this.win) return;
       const pending = this.pendingResize;
       this.pendingResize = null;
-      if (!this.win) return;
 
       this.anchorRequest = pending.rect;
       this.lastCorrection = null;
@@ -219,15 +254,10 @@ class MouseResizeSession {
 
   _queueWindowSync() {
     // Shell objects stay on the main thread; defer and coalesce their updates.
-    this._idle("windowSyncSourceId", () => this._syncWindowRect());
-  }
-
-  _idle(property, callback) {
-    if (this[property]) return;
-    this[property] = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-      this[property] = 0;
-      callback();
-      return GLib.SOURCE_REMOVE;
+    if (this.windowSyncSourceId) return;
+    this.windowSyncSourceId = queueIdle(() => {
+      this.windowSyncSourceId = 0;
+      this._syncWindowRect();
     });
   }
 
@@ -281,27 +311,29 @@ class MouseResizeSession {
   }
 
   _getMinSize() {
-    const [width, height] = this.win.get_min_size?.() ?? [];
-    const hints = width === undefined ? this.win.get_size_hints?.() : null;
+    const { width, height } = getWindowMinSize(this.win);
     return {
-      width: Math.max(MIN_RESIZE_SIZE, width ?? hints?.min_width ?? 0),
-      height: Math.max(MIN_RESIZE_SIZE, height ?? hints?.min_height ?? 0),
+      width: Math.max(MIN_RESIZE_SIZE, width),
+      height: Math.max(MIN_RESIZE_SIZE, height),
     };
   }
 
   _applyRect({ x, y, width, height }) {
     const win = this.win;
+    if (!win) return false;
     win.move_resize_frame(true, x, y, width, height);
     return this.win === win;
   }
 
   _moveFrame({ x, y }) {
     const win = this.win;
+    if (!win) return false;
     win.move_frame(true, x, y);
     return this.win === win;
   }
 
   _onKeyPress(symbol) {
+    if (!this.win) return Clutter.EVENT_STOP;
     if (isShift(symbol)) {
       this._pressShift();
       return Clutter.EVENT_STOP;
@@ -320,11 +352,12 @@ class MouseResizeSession {
   }
 
   _onKeyRelease(event) {
+    if (!this.win) return Clutter.EVENT_STOP;
     if (!this._activationModifierPressed()) {
       this.exit(`event ${event.type()}`);
       return Clutter.EVENT_STOP;
     }
-    const symbol = event.get_key_symbol?.();
+    const symbol = event.get_key_symbol();
     if (isShift(symbol)) {
       this.shiftPressed = false;
       return Clutter.EVENT_STOP;
@@ -345,9 +378,15 @@ class MouseResizeSession {
       height: 1,
     });
     actor.connectObject(
+      "destroy",
+      () => {
+        this.modalActor = null;
+        this.modalGrab = null;
+        this.end();
+      },
       "key-press-event",
       (_actor, event) => {
-        const symbol = event.get_key_symbol?.();
+        const symbol = event.get_key_symbol();
         if (symbol !== Clutter.KEY_Escape) return this._onKeyPress(symbol);
         this.exit("escape");
         return Clutter.EVENT_STOP;
@@ -365,11 +404,18 @@ class MouseResizeSession {
   }
 
   _releaseModal() {
-    if (this.modalGrab) Main.popModal(this.modalGrab);
-    this.modalGrab = null;
-    this.modalActor?.disconnectObject?.(this);
-    this.modalActor?.destroy();
+    const actor = this.modalActor;
+    const grab = this.modalGrab;
     this.modalActor = null;
+    this.modalGrab = null;
+    if (!actor) return;
+    actor.disconnectObject(this);
+    // Destroy the owned actor even if Shell rejects an already-ended grab.
+    try {
+      if (grab) Main.popModal(grab);
+    } finally {
+      actor.destroy();
+    }
   }
 
   _updateIndicator(rect) {
@@ -384,6 +430,14 @@ class MouseResizeSession {
         style:
           `background-color: ${backgroundColor};border: ${border}px solid ${borderColor};border-radius: 5px;`,
       });
+      this.indicator.connectObject(
+        "destroy",
+        () => {
+          this.indicator = null;
+          this.end();
+        },
+        this,
+      );
       this.indicator.hide();
       Main.uiGroup.add_child(this.indicator);
     }
@@ -392,40 +446,62 @@ class MouseResizeSession {
     this.indicator.show();
   }
 
-  _connectExitSignals() {
+  _connectSignals() {
+    const stage = global.stage;
+    const workspaceManager = global.workspace_manager;
+    const monitorManager = getMonitorManager();
+    const display = getDisplay();
+    // Signal registration is synchronous; validate its required sources once.
+    if (
+      !this.win ||
+      ![stage, workspaceManager, monitorManager, display].every(Boolean)
+    ) {
+      this.end();
+      return;
+    }
+
     this._connect(
       this.win,
-      "unmanaged",
-      () => this.exit("window unmanaged"),
+      "size-changed",
+      () => this._queueWindowSync(),
+      "position-changed",
+      () => this._queueWindowSync(),
     );
-    this._connectIf(
-      global.stage,
-      "captured-event",
-      (_actor, event) => {
-        const type = event.type();
-        if (type === Clutter.EventType.KEY_STATE && this._syncShift()) {
-          return Clutter.EVENT_STOP;
-        }
-        if (
-          (type === Clutter.EventType.KEY_RELEASE ||
-            type === Clutter.EventType.KEY_STATE) &&
-          !this._activationModifierPressed()
-        ) {
-          this.exit(`event ${type}`);
-        }
-        return Clutter.EVENT_PROPAGATE;
-      },
+    this._connect(
+      this.cursorTracker,
+      "position-invalidated",
+      () => this._onPointerMove(),
     );
-    this._connectExit(global.workspace_manager, "workspace changed", [
-      "active-workspace-changed",
-    ]);
-    this._connectExit(getMonitorManager(), "monitors changed", [
-      "monitors-changed",
-    ]);
+    this._connect(stage, "destroy", () => {
+      this.connectedObjects.delete(stage);
+      this.cursorSet = false;
+      this.end();
+    });
+    this._connect(stage, "captured-event", (_actor, event) => {
+      if (!this.win) return Clutter.EVENT_PROPAGATE;
+      const type = event.type();
+      if (type === Clutter.EventType.KEY_STATE && this._syncShift()) {
+        return Clutter.EVENT_STOP;
+      }
+      if (
+        (type === Clutter.EventType.KEY_RELEASE ||
+          type === Clutter.EventType.KEY_STATE) &&
+        !this._activationModifierPressed()
+      ) {
+        this.exit(`event ${type}`);
+      }
+      return Clutter.EVENT_PROPAGATE;
+    });
     this._connectExit(
-      getDisplay(),
+      workspaceManager,
+      "workspace changed",
+      "active-workspace-changed",
+    );
+    this._connectExit(monitorManager, "monitors changed", "monitors-changed");
+    this._connectExit(
+      display,
       "focus changed",
-      ["focus-window", "notify::focus-window"],
+      "notify::focus-window",
       () => getFocusedWindow() !== this.win,
     );
 
@@ -433,6 +509,10 @@ class MouseResizeSession {
       GLib.PRIORITY_DEFAULT_IDLE,
       120,
       () => {
+        if (!this.win) {
+          this.modifierWatchSourceId = 0;
+          return GLib.SOURCE_REMOVE;
+        }
         if (this._activationModifierPressed()) {
           return GLib.SOURCE_CONTINUE;
         }
@@ -443,27 +523,13 @@ class MouseResizeSession {
     );
   }
 
-  _connectExit(object, reason, signals, shouldExit = () => true) {
-    for (const signal of signals) {
-      if (
-        this._connectIf(
-          object,
-          signal,
-          () => shouldExit() && this.exit(reason),
-        )
-      ) return;
-    }
+  _connectExit(object, reason, signal, shouldExit = () => true) {
+    this._connect(object, signal, () => shouldExit() && this.exit(reason));
   }
 
   _connect(object, ...signals) {
     object.connectObject(...signals, this);
     this.connectedObjects.add(object);
-  }
-
-  _connectIf(object, signal, handler) {
-    if (!connectObjectIfSignal(object, signal, handler, this)) return false;
-    this.connectedObjects.add(object);
-    return true;
   }
 }
 

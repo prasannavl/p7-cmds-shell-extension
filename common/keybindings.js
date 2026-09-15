@@ -266,6 +266,7 @@ function setBindings(settings, key, bindings) {
 }
 
 function writeBindings(settings, key, bindings) {
+  // GSettings access can fail; report failure so the owning lease can recover.
   try {
     return setBindings(settings, key, bindings) !== false &&
       arraysEqual(getBindings(settings, key), bindings);

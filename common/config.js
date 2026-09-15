@@ -181,6 +181,7 @@ export function parseWinOptsizeConfig(rawValue) {
   if (!rawValue.trim()) {
     return invalid("JSON is empty.");
   }
+  // User-edited JSON must become a validation result instead of escaping.
   try {
     return normalizeWinOptsizeConfig(JSON.parse(rawValue));
   } catch (error) {
@@ -560,6 +561,7 @@ export class ConfigManager {
     if (this._writing) return;
     this._load();
     for (const listener of this._listeners) {
+      // One consumer failure must not stop the remaining listeners.
       try {
         listener(key);
       } catch (error) {
@@ -571,6 +573,7 @@ export class ConfigManager {
   _write(callback) {
     const writing = this._writing;
     this._writing = true;
+    // Always restore the re-entrancy guard when a settings write fails.
     try {
       return callback();
     } finally {

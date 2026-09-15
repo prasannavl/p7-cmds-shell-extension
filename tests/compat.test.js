@@ -3,8 +3,9 @@ import {
   acceleratorsEqual,
   connectWhenWindowRestored,
   getMaximizeState,
+  getWindowMinSize,
   getWindowMonitor,
-  hasSignal,
+  isLiveObject,
   normalizeAcceleratorKey,
   normalizeWindow,
   resolveTopLevelWindow,
@@ -19,10 +20,17 @@ function test(name, callback) {
   print(`ok - ${name}`);
 }
 
-test("maximize flags expose partial and full states", () => {
+function maximizeFlags(horizontal, vertical) {
+  let flags = 0;
+  if (horizontal) flags |= 1;
+  if (vertical) flags |= 2;
+  return flags;
+}
+
+test("modern maximize flags report partial and full states", () => {
   assertEquals(
     getMaximizeState({
-      get_maximize_flags: () => 1,
+      get_maximize_flags: () => maximizeFlags(true, false),
     }),
     {
       any: true,
@@ -33,7 +41,7 @@ test("maximize flags expose partial and full states", () => {
   );
   assertEquals(
     getMaximizeState({
-      get_maximize_flags: () => 3,
+      get_maximize_flags: () => maximizeFlags(true, true),
     }),
     {
       any: true,
@@ -44,7 +52,7 @@ test("maximize flags expose partial and full states", () => {
   );
 });
 
-test("maximize properties provide the legacy flags", () => {
+test("legacy maximize properties are used when flags are unavailable", () => {
   assertEquals(
     getMaximizeState({
       maximized_horizontally: false,
@@ -59,10 +67,27 @@ test("maximize properties provide the legacy flags", () => {
   );
 });
 
+test("zero modern flags still honor legacy maximize properties", () => {
+  assertEquals(
+    getMaximizeState({
+      get_maximize_flags: () => 0,
+      maximized_horizontally: true,
+      maximized_vertically: true,
+    }),
+    {
+      any: true,
+      full: true,
+      horizontal: true,
+      vertical: true,
+    },
+  );
+});
+
 test("normalization leaves ordinary windows untouched", () => {
   const calls = [];
   const win = {
     is_fullscreen: () => false,
+    get_maximize_flags: () => 0,
     maximized_horizontally: false,
     maximized_vertically: false,
     unmake_fullscreen: () => calls.push("fullscreen"),
@@ -76,6 +101,7 @@ test("normalization clears fullscreen and maximize together", () => {
   const calls = [];
   const win = {
     is_fullscreen: () => true,
+    get_maximize_flags: () => 3,
     maximized_horizontally: true,
     maximized_vertically: true,
     unmake_fullscreen: () => calls.push("fullscreen"),
@@ -107,10 +133,29 @@ test("work-area monitor lookup rejects missing and stale monitors", () => {
   assertEquals(getWindowMonitor({ get_monitor: () => 1 }), 1);
 });
 
-test("signal lookup handles missing and non-GObject values", () => {
-  assertEquals(hasSignal(null, "unmanaged"), false);
-  assertEquals(hasSignal({}, "unmanaged"), false);
-  assertEquals(hasSignal({}, "notify::fullscreen"), false);
+test("window minimum size uses the supported Shell API", () => {
+  const win = { get_min_size: () => [true, 320, 240] };
+  assertEquals(getWindowMinSize(win), { width: 320, height: 240 });
+  assertEquals(getWindowMinSize({}), { width: 0, height: 0 });
+  assertEquals(getWindowMinSize({ get_min_size: () => [false, 0, 0] }), {
+    width: 0,
+    height: 0,
+  });
+});
+
+test("disposed Shell objects are treated as unavailable", () => {
+  assertEquals(isLiveObject(null), false);
+  assertEquals(isLiveObject({}), true);
+  assertEquals(isLiveObject({ is_alive: () => false }), false);
+  assertEquals(isLiveObject({ is_destroyed: () => true }), false);
+  assertEquals(
+    isLiveObject({
+      is_alive() {
+        throw new Error("disposed");
+      },
+    }),
+    false,
+  );
 });
 
 test("restored-window callbacks wait for geometry signals and disconnect", () => {
@@ -120,6 +165,7 @@ test("restored-window callbacks wait for geometry signals and disconnect", () =>
   const calls = [];
   const win = {
     is_fullscreen: () => false,
+    get_maximize_flags: () => maximized ? 3 : 0,
     get maximized_horizontally() {
       return maximized;
     },
@@ -142,7 +188,6 @@ test("restored-window callbacks wait for geometry signals and disconnect", () =>
         }
       }
     },
-    find_property: () => null,
   };
 
   connectWhenWindowRestored(
@@ -164,6 +209,7 @@ test("restored-window callbacks cancel when the window is unmanaged", () => {
   const calls = [];
   const win = {
     is_fullscreen: () => true,
+    get_maximize_flags: () => 0,
     maximized_horizontally: false,
     maximized_vertically: false,
     connectObject(...args) {
@@ -175,7 +221,6 @@ test("restored-window callbacks cancel when the window is unmanaged", () => {
     disconnectObject() {
       handlers.clear();
     },
-    find_property: () => null,
   };
   connectWhenWindowRestored(
     win,

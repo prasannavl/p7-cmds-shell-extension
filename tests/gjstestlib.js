@@ -29,6 +29,7 @@ export function createTestSuite(cleanup = () => {}) {
   return {
     test(name, callback) {
       cleanup();
+      // Keep test fixtures isolated even when a test fails.
       try {
         callback();
         passed += 1;

@@ -1,7 +1,5 @@
-// compat.js
-
 import Clutter from "gi://Clutter";
-import GObject from "gi://GObject";
+import GLib from "gi://GLib";
 import Meta from "gi://Meta";
 import {
   acceleratorsEqual as compareAccelerators,
@@ -10,24 +8,62 @@ import {
 
 export const MaximizeFlags = Meta.MaximizeFlags;
 
+// Invalidate owned work before native teardown. Actor destruction also covers
+// compositor teardown without a window's normal unmanaged signal.
+export function watchWindowLifetime(win, onUnavailable) {
+  // A separate owner keeps restoration/geometry disconnection independent.
+  const owner = {};
+  let actor = win.get_compositor_private();
+  if (!actor || actor.is_destroyed()) {
+    onUnavailable();
+    return () => {};
+  }
+  const stop = () => {
+    const window = win;
+    const windowActor = actor;
+    win = null;
+    actor = null;
+    // Disconnect both sources even if one fails during Shell teardown.
+    try {
+      window?.disconnectObject(owner);
+    } finally {
+      windowActor?.disconnectObject(owner);
+    }
+  };
+  win.connectObject("unmanaged", onUnavailable, owner);
+  actor.connectObject(
+    "destroy",
+    () => {
+      // The dying actor disconnects its own signals; never access it afterwards.
+      actor = null;
+      onUnavailable();
+    },
+    owner,
+  );
+  return stop;
+}
+
+// Display/backend/managers belong to Shell's process, not to a command session.
 export function getDisplay() {
   return global.display;
 }
 
 export function getFocusedWindow() {
-  return getDisplay().get_focus_window();
+  const display = getDisplay();
+  if (!display) return null;
+  return display.get_focus_window();
 }
 
 export function getWindowMonitor(win) {
+  const display = getDisplay();
+  if (!win || !display) return null;
   const monitor = win.get_monitor();
-  const monitorCount = getDisplay().get_n_monitors();
+  const monitorCount = display.get_n_monitors();
   return monitor >= 0 && monitor < monitorCount ? monitor : null;
 }
 
 export function resolveTopLevelWindow(win) {
-  if (!win) {
-    return null;
-  }
+  if (!win) return null;
 
   let current = win;
   const seen = new Set([current]);
@@ -43,22 +79,20 @@ export function resolveTopLevelWindow(win) {
 
 export function getMaximizeState(metaWindow) {
   const flags = metaWindow.get_maximize_flags?.() ?? 0;
-  const hFlag = Meta.MaximizeFlags?.HORIZONTAL ?? 1;
-  const vFlag = Meta.MaximizeFlags?.VERTICAL ?? 2;
-  const bothFlag = Meta.MaximizeFlags?.BOTH ?? hFlag | vFlag;
+  // Meta.MaximizeFlags values are stable across the supported Shell versions.
+  const hFlag = 1;
+  const vFlag = 2;
 
-  let horizontal = (flags & hFlag) !== 0;
-  let vertical = (flags & vFlag) !== 0;
+  let horizontal = !!metaWindow.maximized_horizontally;
+  let vertical = !!metaWindow.maximized_vertically;
 
-  if (!flags) {
-    horizontal = !!metaWindow.maximized_horizontally;
-    vertical = !!metaWindow.maximized_vertically;
+  if (flags) {
+    horizontal = (flags & hFlag) !== 0;
+    vertical = (flags & vFlag) !== 0;
   }
 
   const any = horizontal || vertical;
-  const full = flags ? (flags & bothFlag) === bothFlag : horizontal && vertical;
-
-  return { any, full, horizontal, vertical };
+  return { any, full: horizontal && vertical, horizontal, vertical };
 }
 
 export function isWindowMaximized(win) {
@@ -69,12 +103,15 @@ export function isWindowFullscreen(win) {
   return win.is_fullscreen();
 }
 
-export function normalizeWindow(win) {
+export function normalizeWindow(win, isAvailable) {
+  if (!isAvailable()) return false;
   let changed = false;
   if (isWindowFullscreen(win)) {
     win.unmake_fullscreen();
     changed = true;
   }
+  // Mutter may synchronously end the owner's lifetime during a state change.
+  if (!isAvailable()) return changed;
   if (isWindowMaximized(win)) {
     win.unmaximize(MaximizeFlags.BOTH);
     changed = true;
@@ -83,7 +120,7 @@ export function normalizeWindow(win) {
 }
 
 export function isWindowRestored(win) {
-  return !isWindowFullscreen(win) && !getMaximizeState(win).any;
+  return Boolean(win) && !isWindowFullscreen(win) && !getMaximizeState(win).any;
 }
 
 export function connectWhenWindowRestored(win, owner, onRestored, onUnmanaged) {
@@ -91,12 +128,17 @@ export function connectWhenWindowRestored(win, owner, onRestored, onUnmanaged) {
   const finish = (callback) => {
     if (finished) return;
     finished = true;
-    win.disconnectObject?.(owner);
-    callback?.();
+    win.disconnectObject(owner);
+    callback();
   };
   const applyIfReady = () => {
     if (isWindowRestored(win)) finish(onRestored);
   };
+
+  if (!win) {
+    onUnmanaged();
+    return;
+  }
 
   win.connectObject(
     "size-changed",
@@ -107,89 +149,67 @@ export function connectWhenWindowRestored(win, owner, onRestored, onUnmanaged) {
     () => finish(onUnmanaged),
     owner,
   );
-  for (
-    const signal of [
-      "notify::fullscreen",
-      "notify::maximized-horizontally",
-      "notify::maximized-vertically",
-    ]
-  ) {
-    connectObjectIfSignal(win, signal, applyIfReady, owner);
-  }
+  win.connectObject(
+    "notify::fullscreen",
+    applyIfReady,
+    "notify::maximized-horizontally",
+    applyIfReady,
+    "notify::maximized-vertically",
+    applyIfReady,
+    owner,
+  );
   applyIfReady();
 }
 
 export function getCursorTracker() {
-  const display = getDisplay();
-  const tracker = global.backend.get_cursor_tracker
-    ? global.backend.get_cursor_tracker()
-    : Meta.CursorTracker.get_for_display(display);
-  if (!tracker) return null;
-  return {
-    connect(handler, owner) {
-      tracker.connectObject("position-invalidated", handler, owner);
-    },
-    disconnect(owner) {
-      tracker.disconnectObject(owner);
-    },
-  };
-}
-
-// Do not assume obj is a GObject since this is low level method
-// used across different abstractions; higher ones depend on this to
-// validate and handle gracefully.
-export function hasSignal(obj, name) {
-  if (!obj) {
-    return false;
-  }
-  if (name.startsWith("notify::")) {
-    const propName = name.slice("notify::".length);
-    return (
-      typeof obj.find_property === "function" && !!obj.find_property(propName)
-    );
-  }
-  const gtype = obj.constructor?.$gtype;
-  if (!gtype || !GObject.type_is_a(gtype, GObject.TYPE_OBJECT)) {
-    return false;
-  }
-  return GObject.signal_lookup(name, gtype);
-}
-
-export function connectObjectIfSignal(obj, name, handler, owner) {
-  if (!hasSignal(obj, name)) {
-    return false;
-  }
-  obj.connectObject(name, handler, owner);
-  return true;
+  const backend = global.backend;
+  if (!backend) return null;
+  return "get_cursor_tracker" in backend
+    ? backend.get_cursor_tracker()
+    : Meta.CursorTracker.get_for_display(getDisplay());
 }
 
 export function getMonitorManager() {
-  return global.backend.get_monitor_manager();
+  const backend = global.backend;
+  return backend?.get_monitor_manager() ?? null;
 }
 
 export function setResizeCursor(active) {
-  const display = getDisplay();
-
-  // GNOME 45-47 use the older Meta cursor names and display API.
-  if (Meta.Cursor?.MOVE_OR_RESIZE_WINDOW !== undefined) {
-    const cursor = active
-      ? Meta.Cursor.MOVE_OR_RESIZE_WINDOW
-      : Meta.Cursor.DEFAULT;
-    display.set_cursor(cursor);
-    return;
-  }
-
-  // GNOME 48-50 use the modern cursor names. GNOME 50 moves them and the
-  // cursor setter from Meta.Display to Clutter.Stage.
-  const cursors = Meta.Cursor ?? Clutter.CursorType;
-  const cursor = active
-    ? (cursors.ALL_RESIZE ?? cursors.MOVE)
-    : cursors.DEFAULT;
+  // Cursor restoration can race a graphics reset during session teardown.
   if (Meta.Cursor) {
-    display.set_cursor(cursor);
-  } else {
-    global.stage.set_cursor_type(cursor);
+    const display = getDisplay();
+    if (!display) return false;
+    const resizeCursor = Meta.Cursor.ALL_RESIZE ??
+      Meta.Cursor.MOVE_OR_RESIZE_WINDOW;
+    const cursor = active ? resizeCursor : Meta.Cursor.DEFAULT;
+    // Mutter may reject cursor changes while its graphics state is resetting.
+    try {
+      display.set_cursor(cursor);
+      return true;
+    } catch {
+      return false;
+    }
   }
+
+  const stage = global.stage;
+  if (!stage) return false;
+  const cursor = active
+    ? Clutter.CursorType.ALL_RESIZE
+    : Clutter.CursorType.DEFAULT;
+  // Cursor updates can fail while Shell is shutting down or resetting graphics.
+  try {
+    stage.set_cursor_type(cursor);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getWindowMinSize(win) {
+  if (!win) return { width: 0, height: 0 };
+  if (!("get_min_size" in win)) return { width: 0, height: 0 };
+  const [known, width, height] = win.get_min_size();
+  return known ? { width, height } : { width: 0, height: 0 };
 }
 
 export function getPointerData() {
@@ -204,4 +224,12 @@ export const normalizeAcceleratorKey = createAcceleratorKeyNormalizer(
 
 export function acceleratorsEqual(left, right) {
   return compareAccelerators(left, right, normalizeAcceleratorKey);
+}
+
+// Queue one-shot idle work; the caller owns the source ID and cancellation.
+export function queueIdle(callback) {
+  return GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+    callback();
+    return GLib.SOURCE_REMOVE;
+  });
 }

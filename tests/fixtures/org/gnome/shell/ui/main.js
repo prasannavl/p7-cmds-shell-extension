@@ -2,6 +2,7 @@ export let layoutManager = null;
 export const overview = null;
 export let uiGroup = null;
 let modalGrab = null;
+let activeModal = null;
 export let poppedModal = null;
 export const wm = {
   added: [],
@@ -28,11 +29,21 @@ export const wm = {
   },
 };
 
-export function pushModal() {
-  return modalGrab;
+export function pushModal(actor) {
+  if (!modalGrab) return null;
+  const modal = { actor, grab: modalGrab, destroyId: 0 };
+  modal.destroyId = actor.connect("destroy", () => {
+    if (activeModal === modal) popModal(modal.grab);
+  });
+  activeModal = modal;
+  return modal.grab;
 }
 
 export function popModal(grab) {
+  if (activeModal?.grab !== grab) throw new Error("incorrect pop");
+  const { actor, destroyId } = activeModal;
+  activeModal = null;
+  actor.disconnect(destroyId);
   poppedModal = grab;
 }
 
@@ -43,5 +54,6 @@ export function setLayoutManager(value) {
 export function setModalEnvironment(group, grab) {
   uiGroup = group;
   modalGrab = grab;
+  activeModal = null;
   poppedModal = null;
 }

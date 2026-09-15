@@ -129,6 +129,7 @@ export class KeybindingManager {
 
     for (const { command, accelerators } of commandsToBind) {
       let action;
+      // Shell registration may throw; undo earlier registrations as one batch.
       try {
         action = Main.wm.addKeybinding(
           command.id,
@@ -155,7 +156,7 @@ export class KeybindingManager {
   }
 
   _run(command, args) {
-    this._logger.log(`Called keybind ${command.id}`);
+    this._logger.verboseLog(`Called keybind ${command.id}`);
     return command.handler(
       this.config,
       this._logger,

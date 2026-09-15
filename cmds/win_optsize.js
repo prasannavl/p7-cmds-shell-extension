@@ -6,7 +6,9 @@ import {
   getFocusedWindow,
   getWindowMonitor,
   normalizeWindow,
+  queueIdle,
   resolveTopLevelWindow,
+  watchWindowLifetime,
 } from "../shell/compat.js";
 
 const SETTLE_DELAY_MS = 100;
@@ -28,6 +30,7 @@ class WinOptsizeCommand {
     }
 
     const state = this._stateFor(win);
+    if (!state.win) return;
     const { aspectBasedInversion, scales, breakpoints } = config.winOptsize;
     const configKey = JSON.stringify([
       aspectBasedInversion,
@@ -49,7 +52,9 @@ class WinOptsizeCommand {
       this._resetMovedCycle(state, logger);
     }
 
-    if (!normalizeWindow(win)) {
+    const changed = normalizeWindow(win, () => state.win === win);
+    if (!state.win) return;
+    if (!changed) {
       this._apply(config, state);
       return;
     }
@@ -76,25 +81,31 @@ class WinOptsizeCommand {
 
   destroy() {
     if (!this._state) return;
-    this._cancelPending(this._state);
-    this._finishSync(this._state, false);
+    const state = this._state;
     this._state = null;
+    this._cancelPending(state);
+    this._finishSync(state, false);
+    state.stopWatchingWindow?.();
+    state.win = null;
   }
 
   _stateFor(win) {
     if (this._state?.win === win) return this._state;
     this.destroy();
-    this._state = { win, index: -1 };
-    return this._state;
+    const state = { win, index: -1 };
+    this._state = state;
+    state.stopWatchingWindow = watchWindowLifetime(win, () => this.destroy());
+    return state;
   }
 
   _cancelPending(state) {
     if (!state.pending) return;
-    state.win.disconnectObject?.(state.pending);
+    if (state.win) state.win.disconnectObject(state.pending);
     state.pending = null;
   }
 
   _resetMovedCycle(state, logger) {
+    if (!state.win) return;
     const current = cloneRect(state.win.get_frame_rect());
     if (rectEquals(current, state.lastAppliedRect)) return;
     if (state.index !== -1 || state.originalRect || state.lastAppliedRect) {
@@ -114,6 +125,7 @@ class WinOptsizeCommand {
   }
 
   _apply(config, state) {
+    if (!state.win) return;
     const monitor = getWindowMonitor(state.win);
     if (monitor === null) return;
     const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor);
@@ -131,6 +143,8 @@ class WinOptsizeCommand {
   }
 
   _queueSync(state, target) {
+    this._finishSync(state, false);
+    if (!state.win) return;
     const sync = { retrySourceId: 0, settleSourceId: 0 };
     state.sync = sync;
     const current = state.win.get_frame_rect();
@@ -144,14 +158,14 @@ class WinOptsizeCommand {
         delay,
         () => {
           sync.settleSourceId = 0;
-          this._finishSync(state, true, sync);
+          this._finishSync(state, Boolean(state.win), sync);
           return GLib.SOURCE_REMOVE;
         },
       );
     };
-    state.win.connectObject?.(
+    state.win.connectObject(
       "size-changed",
-      settle,
+      () => settle(),
       "position-changed",
       () => !sizeChanges && settle(),
       "unmanaged",
@@ -160,23 +174,31 @@ class WinOptsizeCommand {
     );
 
     // Mutter can leave a fully offscreen actor stale until a later frame sync.
-    sync.retrySourceId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+    sync.retrySourceId = queueIdle(() => {
       sync.retrySourceId = 0;
-      if (state.sync !== sync) return GLib.SOURCE_REMOVE;
-      this._move(state.win, target);
-      if (state.sync !== sync) return GLib.SOURCE_REMOVE;
-      const actor = state.win.get_compositor_private?.();
-      actor?.show?.();
-      actor?.queue_relayout?.();
-      actor?.queue_redraw?.();
+      if (state.sync !== sync) return;
+      if (!this._move(state.win, target)) {
+        this._finishSync(state, false, sync);
+        return;
+      }
+      if (state.sync !== sync || !state.win) return;
+      const actor = state.win.get_compositor_private();
+      if (actor) {
+        actor.show();
+        // Showing an actor can synchronously trigger teardown from other code.
+        if (state.sync !== sync || !state.win) return;
+        actor.queue_relayout();
+        actor.queue_redraw();
+      }
       if (rectEquals(state.win.get_frame_rect(), target)) settle();
-      return GLib.SOURCE_REMOVE;
     });
 
     // A client may clamp the requested size without emitting size-changed.
     settle(SETTLE_TIMEOUT_MS);
     // Own teardown before moving: Mutter may emit unmanaged synchronously.
-    this._move(state.win, target);
+    if (!this._move(state.win, target)) {
+      this._finishSync(state, false, sync);
+    }
   }
 
   _finishSync(state, recordGeometry, sync = state?.sync) {
@@ -184,14 +206,16 @@ class WinOptsizeCommand {
     for (const id of [sync.retrySourceId, sync.settleSourceId]) {
       if (id) GLib.source_remove(id);
     }
-    state.win.disconnectObject?.(sync);
+    if (state.win) state.win.disconnectObject(sync);
     state.sync = null;
-    if (recordGeometry) {
+    if (recordGeometry && state.win) {
       state.lastAppliedRect = cloneRect(state.win.get_frame_rect());
     }
   }
 
   _move(win, { x, y, width, height }) {
+    if (!win) return false;
     win.move_resize_frame(true, x, y, width, height);
+    return this._state?.win === win;
   }
 }

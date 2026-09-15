@@ -1,15 +1,19 @@
 import Clutter from "gi://Clutter";
 import GLib from "gi://GLib";
+import Meta from "gi://Meta";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { createWinMouseResizeCommand } from "../cmds/win_mouseresize.js";
 import { createWinOptsizeCommand } from "../cmds/win_optsize.js";
+import { queueIdle } from "../shell/compat.js";
 import { createTestSuite, noopLogger } from "./gjstestlib.js";
 import { assertEquals } from "./testlib.js";
 
 const logger = noopLogger;
 const actors = [];
 const mouseResize = createWinMouseResizeCommand(() => {
-  const handlers = new Map();
+  const objectHandlers = new Map();
+  const signalHandlers = new Map();
+  let nextSignalId = 1;
   const actor = {
     destroyed: false,
     position: null,
@@ -18,17 +22,34 @@ const mouseResize = createWinMouseResizeCommand(() => {
     connectObject(...args) {
       args.pop();
       for (let index = 0; index < args.length; index += 2) {
-        handlers.set(args[index], args[index + 1]);
+        objectHandlers.set(args[index], args[index + 1]);
       }
     },
     disconnectObject() {
-      handlers.clear();
+      objectHandlers.clear();
+    },
+    connect(signal, handler) {
+      const id = nextSignalId++;
+      signalHandlers.set(id, { signal, handler });
+      return id;
+    },
+    disconnect(id) {
+      signalHandlers.delete(id);
     },
     destroy() {
+      if (this.destroyed) return;
       this.destroyed = true;
+      for (const { signal, handler } of [...signalHandlers.values()]) {
+        if (signal === "destroy") handler(this);
+      }
+      objectHandlers.clear();
+      signalHandlers.clear();
+    },
+    is_destroyed() {
+      return this.destroyed;
     },
     emit(signal, event) {
-      return handlers.get(signal)?.(this, event);
+      return objectHandlers.get(signal)?.(this, event);
     },
     hide() {},
     set_position(x, y) {
@@ -67,6 +88,7 @@ function createWindow({
   signalRejectedPosition = false,
   deferResize = false,
   unmanageAtMove = 0,
+  compositorActor = null,
 } = {}) {
   let frameRect = maximized
     ? { x: 0, y: 0, width: 1000, height: 800 }
@@ -109,6 +131,8 @@ function createWindow({
     get_transient_for: () => null,
     get_monitor: () => monitor,
     get_frame_rect: () => ({ ...frameRect }),
+    get_maximize_flags: () => maximizeFlags,
+    get_min_size: () => [true, minWidth, minHeight],
     get maximized_horizontally() {
       return maximizeFlags !== 0;
     },
@@ -116,6 +140,7 @@ function createWindow({
       return maximizeFlags !== 0;
     },
     is_fullscreen: () => false,
+    is_alive: () => !unmanaged,
     unmake_fullscreen() {},
     unmaximize() {
       unmaximizeCalls += 1;
@@ -160,7 +185,7 @@ function createWindow({
     },
     get_compositor_private() {
       if (unmanaged) throw new Error("actor requested for unmanaged window");
-      return null;
+      return compositorActor;
     },
     connectObject(...args) {
       const owner = args.pop();
@@ -172,13 +197,15 @@ function createWindow({
       }
     },
     disconnectObject(owner) {
+      if (unmanaged) {
+        throw new Error("disconnect requested for disposed window");
+      }
       for (const [signal, connections] of handlers) {
         const remaining = connections.filter((item) => item.owner !== owner);
         if (remaining.length > 0) handlers.set(signal, remaining);
         else handlers.delete(signal);
       }
     },
-    find_property: () => null,
     emit(signal) {
       for (const { callback } of [...(handlers.get(signal) ?? [])]) callback();
     },
@@ -190,6 +217,9 @@ function createWindow({
     unmanage() {
       unmanaged = true;
       this.emit("unmanaged");
+    },
+    dispose() {
+      unmanaged = true;
     },
   };
 }
@@ -208,23 +238,55 @@ function waitForMainContext(milliseconds) {
   loop.run();
 }
 
+function createSignalSource() {
+  const handlers = new Map();
+  let alive = true;
+  return {
+    get connectionCount() {
+      return handlers.size;
+    },
+    is_alive: () => alive,
+    dispose() {
+      alive = false;
+      handlers.clear();
+    },
+    connectObject(...args) {
+      if (!alive) throw new Error("connect requested for disposed source");
+      const owner = args.pop();
+      for (let index = 0; index < args.length; index += 2) {
+        handlers.set(args[index], { callback: args[index + 1], owner });
+      }
+    },
+    disconnectObject(owner) {
+      if (!alive) throw new Error("disconnect requested for disposed source");
+      for (const [signal, connection] of handlers) {
+        if (connection.owner === owner) handlers.delete(signal);
+      }
+    },
+    emit(signal, ...args) {
+      return handlers.get(signal)?.callback(this, ...args);
+    },
+  };
+}
+
 function setGlobal(win, monitorCount = 1) {
+  const monitorManager = createSignalSource();
   globalThis.global = {
     backend: {
-      get_monitor_manager: () => null,
+      get_monitor_manager: () => monitorManager,
     },
-    display: {
+    display: Object.assign(createSignalSource(), {
       get_focus_window: () => win,
       get_n_monitors: () => monitorCount,
       get_monitor_manager: () => null,
-      disconnectObject() {},
-    },
-    stage: {
-      disconnectObject() {},
+    }),
+    stage: Object.assign(createSignalSource(), {
       set_cursor_type() {},
-    },
-    workspace_manager: { disconnectObject() {} },
+    }),
+    workspace_manager: createSignalSource(),
   };
+  Meta.CursorTracker.get_for_display = () =>
+    global.backend.get_cursor_tracker();
 }
 
 function prepareOptsize(win) {
@@ -294,6 +356,31 @@ function cleanup() {
 }
 
 const { test, done } = createTestSuite(cleanup);
+
+test("queueIdle defers one-shot work and ignores continuation values", () => {
+  let calls = 0;
+  queueIdle(() => {
+    calls += 1;
+    return calls === 1 ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+  });
+  assertEquals(calls, 0);
+
+  drainMainContext();
+  assertEquals(calls, 1);
+  drainMainContext();
+  assertEquals(calls, 1);
+});
+
+test("queueIdle returns a cancellable source ID", () => {
+  let calls = 0;
+  const id = queueIdle(() => {
+    calls += 1;
+  });
+
+  assertEquals(GLib.source_remove(id), true);
+  drainMainContext();
+  assertEquals(calls, 0);
+});
 
 test("optsize applies centered geometry from the current work area", () => {
   const win = createWindow();
@@ -484,6 +571,33 @@ test("optsize cancels deferred sync when the window is unmanaged", () => {
   assertEquals(win.moves.length, 1);
 });
 
+test("optsize drops deferred work for a silently disposed window", () => {
+  const win = createWindow();
+  prepareOptsize(win);
+
+  optsize.run(config, logger);
+  win.dispose();
+  drainMainContext();
+
+  assertEquals(win.moves.length, 1);
+});
+
+test("optsize ignores a compositor actor lost during a graphics reset", () => {
+  const compositorActor = {
+    is_destroyed: () => true,
+    show() {
+      throw new Error("disposed actor used");
+    },
+  };
+  const win = createWindow({ compositorActor });
+  prepareOptsize(win);
+
+  optsize.run(config, logger);
+  drainMainContext();
+
+  assertEquals(win.moves.length, 2);
+});
+
 test("optsize handles synchronous unmanage during either move", () => {
   for (const unmanageAtMove of [1, 2]) {
     const win = createWindow({ unmanageAtMove });
@@ -522,6 +636,151 @@ test("mouse resize cleanly releases a session without a cursor tracker", () => {
     messages.filter((message) => message.endsWith("no cursor tracker")).length,
     2,
   );
+});
+
+for (
+  const [name, getSource] of [
+    ["stage", () => global.stage],
+    ["workspace manager", () => global.workspace_manager],
+    ["monitor manager", () => global.backend.get_monitor_manager()],
+    ["display", () => global.display],
+  ]
+) {
+  test(`mouse resize validates a disposed ${name} before wiring any signal`, () => {
+    const win = createWindow();
+    prepareMouseResize(win);
+    const sources = [
+      global.stage,
+      global.workspace_manager,
+      global.backend.get_monitor_manager(),
+      global.display,
+    ];
+    let windowConnections = 0;
+    win.connectObject = () => {
+      windowConnections += 1;
+    };
+    let restored = 0;
+    mouseResize.run(config, logger, {
+      suppressKeybindings() {
+        getSource().dispose();
+        return {
+          restore() {
+            restored += 1;
+          },
+        };
+      },
+    }, bindingFor());
+
+    assertEquals(windowConnections, 0);
+    assertEquals(sources.map((source) => source.connectionCount), [0, 0, 0, 0]);
+    assertEquals(restored, 1);
+    assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+    assertEquals(Main.poppedModal !== null, true);
+
+    startMouseResize(createWindow());
+    assertEquals(actors.map(({ destroyed }) => destroyed), [
+      true,
+      true,
+      false,
+      false,
+    ]);
+  });
+}
+
+test("mouse resize rejects an unavailable monitor manager", () => {
+  prepareMouseResize(createWindow());
+  let restored = 0;
+  mouseResize.run(config, logger, {
+    suppressKeybindings() {
+      global.backend.get_monitor_manager = () => null;
+      return {
+        restore() {
+          restored += 1;
+        },
+      };
+    },
+  }, bindingFor());
+
+  assertEquals(restored, 1);
+  assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+});
+
+test("mouse resize validates its cursor tracker before wiring any signal", () => {
+  prepareMouseResize(createWindow());
+  const tracker = createSignalSource();
+  global.backend.get_cursor_tracker = () => tracker;
+  let restored = 0;
+  mouseResize.run(config, logger, {
+    suppressKeybindings() {
+      tracker.dispose();
+      return {
+        restore() {
+          restored += 1;
+        },
+      };
+    },
+  }, bindingFor());
+
+  assertEquals(tracker.connectionCount, 0);
+  assertEquals(restored, 1);
+  assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+});
+
+for (
+  const [name, getSource, signal] of [
+    ["workspace", () => global.workspace_manager, "active-workspace-changed"],
+    ["monitor", () => global.backend.get_monitor_manager(), "monitors-changed"],
+  ]
+) {
+  test(`mouse resize exits and disconnects on a ${name} change`, () => {
+    startMouseResize(createWindow());
+    const sources = [
+      global.stage,
+      global.workspace_manager,
+      global.backend.get_monitor_manager(),
+      global.display,
+    ];
+    assertEquals(sources.map((source) => source.connectionCount), [1, 1, 1, 1]);
+
+    getSource().emit(signal);
+
+    assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+    assertEquals(sources.map((source) => source.connectionCount), [0, 0, 0, 0]);
+  });
+}
+
+test("mouse resize only exits a focus notification when focus changes", () => {
+  startMouseResize(createWindow());
+  global.display.emit("notify::focus-window");
+  assertEquals(actors.map(({ destroyed }) => destroyed), [false, false]);
+
+  global.display.get_focus_window = () => createWindow();
+  global.display.emit("notify::focus-window");
+  assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+});
+
+test("mouse resize exits on captured modifier release", () => {
+  const movePointer = startMouseResize(createWindow());
+  movePointer([200, 200, 0]);
+  assertEquals(
+    global.stage.emit("captured-event", {
+      type: () => Clutter.EventType.KEY_RELEASE,
+    }),
+    Clutter.EVENT_PROPAGATE,
+  );
+
+  assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+  assertEquals(global.stage.connectionCount, 0);
+});
+
+test("mouse resize ends quietly after a signal source is silently disposed", () => {
+  startMouseResize(createWindow());
+  global.backend.get_monitor_manager().dispose();
+
+  waitForMainContext(150);
+
+  assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+  assertEquals(global.stage.connectionCount, 0);
 });
 
 test("mouse resize applies accepted geometry and toggles its session off", () => {
@@ -625,6 +884,37 @@ test("mouse resize handles synchronous unmanage during its first move", () => {
 
   assertEquals(win.moves.length, 1);
   assertEquals(actors.map(({ destroyed }) => destroyed), [true, true]);
+});
+
+test("mouse resize handles Shell auto-pop after its modal actor is destroyed", () => {
+  const win = createWindow();
+  prepareMouseResize(win);
+  mouseResize.run(
+    config,
+    logger,
+    { suppressKeybindings: emptyOverride },
+    bindingFor(),
+  );
+  actors[0].destroy();
+  assertEquals(Main.poppedModal !== null, true);
+
+  mouseResize.run(
+    config,
+    logger,
+    { suppressKeybindings: emptyOverride },
+    bindingFor(),
+  );
+  mouseResize.run(
+    config,
+    logger,
+    { suppressKeybindings: emptyOverride },
+    bindingFor(),
+  );
+
+  assertEquals(actors[0].destroyed, true);
+  assertEquals(actors[1].destroyed, true);
+  assertEquals(actors.length, 4);
+  assertEquals(actors[2].destroyed, false);
 });
 
 test("mouse resize handles synchronous unmanage during anchor correction", () => {
