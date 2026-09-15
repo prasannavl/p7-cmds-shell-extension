@@ -2,6 +2,10 @@ set -euo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_dir"
+shell_test_env=(
+  env
+  G_RESOURCE_OVERLAYS="/org/gnome/shell=$repo_dir/tests/fixtures/org/gnome/shell"
+)
 test_schema_dir=$(mktemp -d)
 trap 'rm -rf "$test_schema_dir"' EXIT
 cp schemas/org.gnome.shell.extensions.p7-cmds.gschema.xml \
@@ -63,14 +67,11 @@ run_test settings env \
   GSETTINGS_SCHEMA_DIR="$test_schema_dir" \
   GSETTINGS_BACKEND=memory \
   gjs -m tests/settings.test.js
-run_test keybindings env \
+run_test keybindings "${shell_test_env[@]}" \
   GSETTINGS_SCHEMA_DIR="$test_schema_dir" \
   GSETTINGS_BACKEND=memory \
-  G_RESOURCE_OVERLAYS="/org/gnome/shell=$repo_dir/tests/fixtures/org/gnome/shell" \
   gjs -m tests/keybindmanager.test.js
-run_test commands env \
-  G_RESOURCE_OVERLAYS="/org/gnome/shell=$repo_dir/tests/fixtures/org/gnome/shell" \
-  gjs -m tests/commands.test.js
+run_test commands "${shell_test_env[@]}" gjs -m tests/commands.test.js
 run_output_test prefs-module "preferences window constructed" \
   xvfb-run -a env \
   GSETTINGS_SCHEMA_DIR="$test_schema_dir" \
@@ -83,10 +84,8 @@ run_output_test prefs-module-without-clutter "preferences window constructed" \
   GSETTINGS_BACKEND=memory \
   gjs -m tests/prefs-module.test.js
 run_output_test runtime-modules "runtime modules loaded" \
-  env G_RESOURCE_OVERLAYS="/org/gnome/shell=$repo_dir/tests/fixtures/org/gnome/shell" \
-  gjs -m tests/runtime-modules.test.js
+  "${shell_test_env[@]}" gjs -m tests/runtime-modules.test.js
 run_output_test runtime-modules-without-gdk "runtime modules loaded" \
-  env \
+  "${shell_test_env[@]}" \
   GI_TYPELIB_PATH="$(without_gi_namespace Gdk)" \
-  G_RESOURCE_OVERLAYS="/org/gnome/shell=$repo_dir/tests/fixtures/org/gnome/shell" \
   gjs -m tests/runtime-modules.test.js

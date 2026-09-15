@@ -2,6 +2,12 @@ import Adw from "gi://Adw";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import { acceleratorsEqual } from "../common/config.js";
+import { normalizeAcceleratorKey } from "../prefs/accelerators.js";
+import {
+  getScaleIncrement,
+  normalizeScaleSpinValue,
+} from "../prefs/optsize.js";
+import { fillPreferencesWindow } from "../prefs/ui.js";
 import { assertEquals } from "./testlib.js";
 
 const resourcePath = GLib.getenv("GNOME_SHELL_EXTENSIONS_RESOURCE");
@@ -11,14 +17,6 @@ const resource = Gio.Resource.load(resourcePath);
 resource._register();
 
 await import("../prefs.js");
-const {
-  fillPreferencesWindow,
-  getScaleIncrement,
-  normalizeAcceleratorKey,
-  normalizeScaleSpinValue,
-} = await import(
-  "../prefs/ui.js"
-);
 assertEquals(Boolean(Adw.SpinRow), true);
 assertEquals([0.5, 1, 2, 512, 513, 1024, 1025].map(getScaleIncrement), [
   0.1,

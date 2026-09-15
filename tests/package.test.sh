@@ -19,8 +19,15 @@ expected_files=$(printf '%s\n' \
   shell/logger.js \
   metadata.json \
   prefs/ \
+  prefs/accelerators.js \
   prefs/config.js \
+  prefs/context.js \
+  prefs/fullconfig.js \
+  prefs/mouseresize.js \
+  prefs/optsize.js \
+  prefs/shortcuts.js \
   prefs/ui.js \
+  prefs/widgets.js \
   prefs.js \
   schemas/ \
   schemas/org.gnome.shell.extensions.p7-cmds.gschema.xml | LC_ALL=C sort)
@@ -36,4 +43,4 @@ if ! cmp -s metadata.json <(unzip -p "$archive" metadata.json); then
   exit 1
 fi
 
-echo "ok - package contains exactly the runtime files and current metadata"
+echo "ok - package contains the expected files and current metadata"

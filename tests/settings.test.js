@@ -2,13 +2,18 @@ import Gio from "gi://Gio";
 import Meta from "gi://Meta";
 import Shell from "gi://Shell";
 import {
+  ALL_SETTING_KEYS,
   CONFIG_REVISION,
   ConfigManager,
   DEFAULT_WIN_OPTSIZE_CONFIG,
 } from "../common/config.js";
 import { normalizeAcceleratorKey } from "../shell/compat.js";
 import { Logger } from "../shell/logger.js";
-import { readFullConfig, replaceFullConfig } from "../prefs/config.js";
+import {
+  readFullConfig,
+  replaceFullConfig,
+  resetFullConfig,
+} from "../prefs/config.js";
 import { createTestSuite, installConnectObject } from "./gjstestlib.js";
 import { assertEquals } from "./testlib.js";
 
@@ -44,6 +49,7 @@ function loggerFixture() {
 
 function withManager(callback, logger = loggerFixture()) {
   const manager = new ConfigManager(settings, logger, runtime);
+  // Always disconnect the fixture manager when an assertion fails.
   try {
     callback(manager, logger);
   } finally {
@@ -275,6 +281,7 @@ test("invalid full config cannot partially change settings", () => {
   const invalid = JSON.parse(JSON.stringify(original));
   invalid.winMouseResize.borderSize = 0;
   let error = null;
+  // Capture the expected validation failure for assertions below.
   try {
     replaceFullConfig(settings, invalid, normalizeAcceleratorKey);
   } catch (caught) {
@@ -285,6 +292,33 @@ test("invalid full config cannot partially change settings", () => {
     readFullConfig(settings, normalizeAcceleratorKey),
     original,
   );
+});
+
+test("full config reset rejects locked settings before changing any key", () => {
+  const resetKeys = [];
+  const lockedKey = ALL_SETTING_KEYS.at(-1);
+  let error = null;
+  // Capture the expected write-access failure for assertions below.
+  try {
+    resetFullConfig({
+      is_writable: (key) => key !== lockedKey,
+      reset: (key) => resetKeys.push(key),
+    });
+  } catch (caught) {
+    error = caught;
+  }
+  assertEquals(error?.message, `Setting is not writable: ${lockedKey}`);
+  assertEquals(resetKeys, []);
+});
+
+test("full config reset restores every schema default", () => {
+  settings.set_boolean("verbose-logging", true);
+  settings.set_int("win-mouseresize-border-size", 9);
+
+  resetFullConfig(settings);
+
+  assertEquals(settings.get_user_value("verbose-logging"), null);
+  assertEquals(settings.get_user_value("win-mouseresize-border-size"), null);
 });
 
 test("sanitizing a settings change emits one configuration reload", () => {

@@ -43,15 +43,12 @@ export function readFullConfig(settings, normalizeKey) {
 
 export function replaceFullConfig(settings, rawConfig, normalizeKey) {
   const config = requireFullConfig(rawConfig, normalizeKey);
-  for (const key of ALL_SETTING_KEYS) {
-    if (!settings.is_writable(key)) {
-      throw new Error(`Setting is not writable: ${key}`);
-    }
-  }
+  requireWritableSettings(settings);
 
   const previous = new Map(
     ALL_SETTING_KEYS.map((key) => [key, settings.get_value(key)]),
   );
+  // Replacing the full config is transactional across every GSettings key.
   try {
     for (const [key, type, value] of getSettingValues(config)) {
       if (settings[`set_${type}`](key, value) === false) {
@@ -63,6 +60,19 @@ export function replaceFullConfig(settings, rawConfig, normalizeKey) {
     throw error;
   }
   return config;
+}
+
+export function resetFullConfig(settings) {
+  requireWritableSettings(settings);
+  for (const key of ALL_SETTING_KEYS) settings.reset(key);
+}
+
+function requireWritableSettings(settings) {
+  for (const key of ALL_SETTING_KEYS) {
+    if (!settings.is_writable(key)) {
+      throw new Error(`Setting is not writable: ${key}`);
+    }
+  }
 }
 
 function getSettingValues(config) {

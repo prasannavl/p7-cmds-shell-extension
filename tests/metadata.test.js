@@ -80,7 +80,14 @@ Deno.test("all relative runtime imports resolve", async () => {
     "shell/keybindingmanager.js",
     "shell/logger.js",
     "prefs/config.js",
+    "prefs/accelerators.js",
+    "prefs/context.js",
+    "prefs/fullconfig.js",
+    "prefs/mouseresize.js",
+    "prefs/optsize.js",
+    "prefs/shortcuts.js",
     "prefs/ui.js",
+    "prefs/widgets.js",
     "cmds/win_mouseresize.js",
     "cmds/win_optsize.js",
   ];
@@ -88,6 +95,7 @@ Deno.test("all relative runtime imports resolve", async () => {
     const entrypointUrl = new URL(entrypoint, root);
     const source = await Deno.readTextFile(entrypointUrl);
     for (const match of source.matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/g)) {
+      // Replace a raw filesystem error with the offending import location.
       try {
         await Deno.stat(new URL(match[1], entrypointUrl));
       } catch {
