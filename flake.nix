@@ -47,13 +47,28 @@
     packages = forAllSystems (system: let
       pkgs = pkgsFor system;
       buildPackages = buildPackagesFor pkgs;
+      inherit (pkgs.lib.fileset) fileFilter toSource unions;
+      # Make pack/install inputs; generated schemas and ZIPs stay out.
+      packageSrc = toSource {
+        root = ./.;
+        fileset = unions ([
+            ./Makefile
+            ./metadata.json
+            ./extension.js
+            ./prefs.js
+            ./README.md
+            ./CHANGELOG.md
+            (fileFilter (file: file.hasExt "gschema.xml") ./schemas)
+          ]
+          ++ map (fileFilter (file: file.hasExt "js")) [./common ./cmds ./shell ./prefs]);
+      };
     in rec {
       p7-cmds = pkgs.stdenvNoCC.mkDerivation {
         pname = "gnome-shell-extension-p7-cmds";
         extensionUuid = uuid;
 
         version = builtins.toString metadata.version;
-        src = ./.;
+        src = packageSrc;
         nativeBuildInputs = buildPackages;
 
         buildPhase = ''
