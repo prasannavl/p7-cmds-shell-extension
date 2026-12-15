@@ -98,38 +98,49 @@
       });
 
     devShells = forAllSystems (system: let
+      worktree = import ./nix/worktree {inherit pkgs;};
       pkgs = pkgsFor system;
       buildPackages = buildPackagesFor pkgs;
       formatterPkgs = formatterPkgsFor pkgs;
-      versionShells = nixpkgs.lib.mapAttrs (
-        _name: source: let
-          versionPkgs = import source {inherit system;};
-          gnomeShell = versionPkgs.gnome-shell or versionPkgs.gnome.gnome-shell;
-        in
-          versionPkgs.mkShell {
-            packages = [
-              versionPkgs.gjs
-              versionPkgs.glib
-              versionPkgs.libadwaita
-              versionPkgs.xvfb-run
-              gnomeShell
-            ];
-            shellHook = ''
-              export GNOME_SHELL_STORE=${gnomeShell}
-              export GNOME_SHELL_EXTENSIONS_RESOURCE=${gnomeShell}/share/gnome-shell/org.gnome.Shell.Extensions.src.gresource
-            '';
-          }
-      ) versionNixpkgs;
+      versionShells =
+        nixpkgs.lib.mapAttrs (
+          _name: source: let
+            versionPkgs = import source {inherit system;};
+            gnomeShell = versionPkgs.gnome-shell or versionPkgs.gnome.gnome-shell;
+          in
+            versionPkgs.mkShell {
+              packages = [
+                worktree
+                versionPkgs.gjs
+                versionPkgs.glib
+                versionPkgs.libadwaita
+                versionPkgs.xvfb-run
+                gnomeShell
+              ];
+              shellHook = ''
+                ${worktree.shellHook}
+                export GNOME_SHELL_STORE=${gnomeShell}
+                export GNOME_SHELL_EXTENSIONS_RESOURCE=${gnomeShell}/share/gnome-shell/org.gnome.Shell.Extensions.src.gresource
+              '';
+            }
+        )
+        versionNixpkgs;
     in
-      versionShells // {
+      versionShells
+      // {
         default = pkgs.mkShell {
-          packages = buildPackages ++ formatterPkgs ++ [
-            pkgs.gjs
-            pkgs.gnumake
-            pkgs.libadwaita
-            pkgs.xvfb-run
-          ];
+          packages =
+            buildPackages
+            ++ formatterPkgs
+            ++ [
+              worktree
+              pkgs.gjs
+              pkgs.gnumake
+              pkgs.libadwaita
+              pkgs.xvfb-run
+            ];
           shellHook = ''
+            ${worktree.shellHook}
             shellGiPath=$(nix-store -qR ${pkgs.gnome-shell} | while IFS= read -r dependency; do
               find "$dependency/lib" -maxdepth 3 -type f -name '*.typelib' -printf '%h\n' 2>/dev/null
             done | sort -u | paste -sd:)
